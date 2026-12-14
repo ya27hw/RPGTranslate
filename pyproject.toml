@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rpgtranslate"
+version = "1.0.0rc3"
+description = "Data-only, resumable RPG Maker localization"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["lz4>=4.3,<5", "fonttools>=4.60,<5", "langdetect==1.0.9"]
+
+[project.optional-dependencies]
+desktop = ["PySide6-Essentials>=6.8,<7"]
+
+[project.gui-scripts]
+rpgtranslate-gui = "rpgtranslate.gui:main"
+
+[project.scripts]
+rpgtranslate = "rpgtranslate.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rpgtranslate"]

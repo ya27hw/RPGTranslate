@@ -1,0 +1,28 @@
+name: Desktop and CLI tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install build ruff
+      - run: ruff check --select E9,F src tests
+      - run: python -m build
+      - run: python -m pip install dist/*.whl 'PySide6-Essentials>=6.8,<7'
+      - run: rpgtranslate --version
+      - run: python -m unittest discover -s tests

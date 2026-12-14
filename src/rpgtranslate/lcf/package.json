@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "name": "rpgtranslate-lcf",
+  "scripts": {
+    "build": "esbuild bridge.mjs --platform=node --target=node18 --bundle --format=cjs --outfile=codec.cjs --legal-comments=inline --metafile=build/meta.json"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "rpgrt": "0.3.1"
+  }
+}
