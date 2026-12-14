@@ -70,6 +70,7 @@ Use projects you have permission to edit. Encrypted packages require authorized,
 
 Drafts, profiles and job history live in `~/.local/share/rpgtranslate-desktop` by default. They can contain source text and paths and are not encrypted. Keep that directory outside your projects. Set `RPGTRANSLATE_HOME` to use a different private directory. For bug reports, reproduce the issue with invented text and remove identifying details.
 
+- **Missing `libEGL.so.1` on Ubuntu or Debian?** Install `libegl1` with your system package manager, then run the installer again.
 - **Nothing detected?** Check that the folder includes the project data. Use a single project per folder or archive.
 - **A line won’t save?** Copy its original text, then replace the words while preserving control codes, line breaks and placeholders.
 - **Can’t connect?** Check the API base URL, loaded model and environment variable. You can keep editing by hand.
