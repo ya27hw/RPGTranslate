@@ -4,12 +4,56 @@ import json
 import hashlib
 import threading
 import time
+from typing import NamedTuple
+from contextlib import nullcontext
+from dataclasses import replace
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from . import inference, text
-from .provider import Fault, Retry, Transient, Truncated
+from . import dialogue, fidelity, inference, text, terminology
+from .provider import Fault, RateLimited, Retry, Transient, Truncated
+from .scheduling import SceneQueue
 
-TERMS = ("name", "item", "skill", "enemy", "term", "menu")
+TERMS = ("name", "item", "skill", "enemy", "term", "menu", "speaker", "config_option")
+
+
+class PreparedBatch(NamedTuple):
+    units: list
+    limit: int
+    messages: list
+    prompt_cost: int
+    context: dict
+
+
+class Glossary:
+    """Narrow substring searches while retaining the original prompt order."""
+
+    def __init__(self, terms):
+        self.terms = terms
+        self.index = defaultdict(list)
+        if len(terms) >= 128:
+            for rank, (word, translation) in enumerate(terms.items()):
+                # Prefer the less crowded end for terms sharing a common prefix.
+                bucket = min(
+                    (word[:2], word[-2:]),
+                    key=lambda part: len(self.index.get(part, ())),
+                )
+                self.index[bucket].append((rank, word, translation))
+
+    def matches(self, phrase):
+        if not self.index:
+            yield from ((k, v) for k, v in self.terms.items() if k in phrase)
+            return
+        parts = set(phrase)
+        parts.add("")
+        parts.update(phrase[i : i + 2] for i in range(len(phrase) - 1))
+        hits = [
+            item
+            for part in parts
+            for item in self.index.get(part, ())
+            if item[1] in phrase
+        ]
+        for _, word, value in sorted(hits):
+            yield word, value
 
 
 def key(*items):
@@ -26,22 +70,20 @@ def translatable(value):
     return any(c.isalpha() for c in text.visible(value))
 
 
-def index_rows(docs, engine, prefix):
+def index_rows(docs, engine, prefix, split_from=None):
     """Group identical contexts and link referenced names before translating."""
     characters = defaultdict(list)
     rows = {}
     mapped = {}
     grouped = [[], []]
-    name_keys = set()
-    compared = any(
-        "Actor names are compared" in warning
-        for doc in docs.values()
-        for warning in doc.warnings
-    )
     for path, doc in docs.items():
+        # Supplemental plugin rows must never shift an existing draft's keys.
+        original = [u for u in doc.units if not terminology.supplement(u)]
         for i, u in enumerate(doc.units):
-            before = doc.units[i - 1].text[:180] if i else ""
-            after = doc.units[i + 1].text[:180] if i + 1 < len(doc.units) else ""
+            before = after = ""
+            if i < len(original):
+                before = original[i - 1].text[:180] if i else ""
+                after = original[i + 1].text[:180] if i + 1 < len(original) else ""
             if u.speaker and len(characters[u.speaker]) < 4:
                 characters[u.speaker].append(u.text[:160])
             ctx = (path, u.context, u.speaker, before, after, u.encoding, u.limit)
@@ -54,6 +96,10 @@ def index_rows(docs, engine, prefix):
             )
             if linked:
                 ctx = ("linked actor name",)
+            elif u.kind in ("speaker", "config_option") or u.context.startswith(
+                "plugin field shop "
+            ):
+                ctx = ("linked label",)
             elif u.kind == "dialogue":
                 ctx = (
                     path,
@@ -65,13 +111,27 @@ def index_rows(docs, engine, prefix):
                     u.limit,
                 )
             k = key(prefix, u.kind, ctx, u.text)
-            if linked:
-                name_keys.add(k)
+            if u.kind == "dialogue" and k in rows and u.scene:
+                previous_key = k
+                k = key(k, path, u.key)
+                if split_from is not None:
+                    split_from[k] = previous_key
             mapped[path, u.key] = k
             if k not in rows:
                 rows[k] = (u, before, after)
                 grouped[int(u.kind not in TERMS)].append(k)
-    return characters, rows, mapped, grouped, name_keys, compared
+    # A linked actor's representative can be an Actors database record.
+    # Attach input limits to that same row, keeping the old stable identifier.
+    for rel, check, limit in terminology.input_checks(docs):
+        k = mapped[rel, check.key]
+        unit, before, after = rows[k]
+        rows[k] = (
+            replace(unit, name_limit=min(unit.name_limit or limit, limit)),
+            before,
+            after,
+        )
+    domains = terminology.comparison_domains(docs, mapped, engine)
+    return characters, rows, mapped, grouped, domains, bool(domains)
 
 
 def translate(job, docs, profile, *, offline=False, allow_partial=False):
@@ -92,9 +152,17 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
         profile.width,
         "v2",
     )
-    characters, rows, mapped, grouped, name_keys, compared = index_rows(
+    draft = getattr(job, "catalog", None)
+    characters, rows, mapped, grouped, name_keys, compared = draft or index_rows(
         docs, state["engine"], prefix
     )
+    if draft:
+        # Drafts already have stable per-project keys. Only saved terms are
+        # needed as context outside the explicit translation scope.
+        grouped = [
+            [k for k in group if k in job.selection or (i == 0 and job.ids[k].value)]
+            for i, group in enumerate(grouped)
+        ]
     if hasattr(job, "bind_rows"):
         job.bind_rows(mapped)
     results = job.saved(set(grouped[0]), config["fresh"])
@@ -104,11 +172,18 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
     if state["uncertain_tokens"]:
         state["estimated_usage"] = True
     previous = {e["unit"]: e for e in state.get("errors", [])}
+    if draft:
+        for k in job.selection:
+            hint = text.repair_hint(job.ids[k].issue)
+            if hint:
+                previous[k] = {"last_validation": hint}
     state.setdefault("retry_counts", {})
     state.update(
         skipped=[],
         skipped_count=0,
         skipped_locations=0,
+        fidelity_warnings=[],
+        fidelity_warning_count=0,
         width_warnings=[],
         width_warning_count=0,
         unique=len(rows),
@@ -122,19 +197,21 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
         seen = {}
         for k in grouped[0]:
             if k in name_keys and k in results:
-                if results[k] in seen and seen[results[k]] != rows[k][0].text:
+                if terminology.collision(
+                    seen, name_keys[k], rows[k][0].text, results[k]
+                ):
                     del results[k]
-                else:
-                    seen[results[k]] = rows[k][0].text
-    lock = threading.Lock()
+    lock = threading.RLock()
     workers = 1 if profile.token_budget else profile.concurrency
-    progress = inference.Progress(state, workers)
+    progress = inference.Progress(state, workers, adaptive=profile.adaptive, lock=lock)
     attempts = Counter()
     errors = {}
     locations = Counter(mapped.values())
 
     def check():
         job.check_cancel()
+        if progress.failure is not None:
+            raise progress.failure
         if state.get("stop_reason") == "provider_unavailable":
             raise Fault(
                 "Provider unavailable after three exhausted batches. Resume when the endpoint recovers"
@@ -149,22 +226,28 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
             and not config.get("strict_width")
         )
 
-    def accept(k, value):
+    def accept(k, value, staged=None):
         with lock:
             if (
                 compared
                 and k in name_keys
                 and any(
                     other != k
+                    and terminology.clash(name_keys[other], name_keys[k])
                     and results.get(other) == value
                     and rows[other][0].text != rows[k][0].text
                     for other in name_keys
                 )
             ):
                 raise Retry(
-                    "Choose distinct translations for different actor names in event conditions"
+                    "Choose distinct translations for different configuration options"
+                    if name_keys[k] == "option"
+                    else "Choose distinct translations for different actor names in event conditions"
                 )
-            job.store(k, value)
+            if staged is None:
+                job.store(k, value)
+            else:
+                staged.append((k, value))
             results[k] = value
             state["completed"] = len(results)
 
@@ -192,25 +275,68 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
             if hasattr(job, "excerpts"):
                 job.excerpts[k] = u.text[:160]
 
-    def make_request(keys, feedback):
+    records = dialogue.load(state["input"]) if not offline else []
+    scenes = None
+    references = fidelity.Context(docs if not offline else {}, state["engine"])
+    japanese_english = text.language(source) == "ja" and text.language(target) == "en"
+
+    def translated_value(k):
+        if draft:
+            with job.project.lock:
+                return job.ids[k].value
+        with lock:
+            return results.get(k)
+
+    def make_request(keys, feedback, depth, lookup):
         items = []
         speakers = {}
         relevant = {}
+        scene_ids = scenes.scene_ids(keys) if draft else []
+        mixed = len(set(scene_ids)) > 1
         for i, k in enumerate(keys):
             u, prev, nxt = rows[k]
-            if u.speaker:
+            if u.kind == "dialogue":
+                prev, nxt = scenes.window(k, max(0, depth), lookup)
+                if u.speaker and depth > 0 and not mixed:
+                    samples = speakers.setdefault(u.speaker, [])
+                    for line in [*prev, *nxt]:
+                        if (
+                            line["speaker"] == u.speaker
+                            and len(samples) < 4
+                            and line["source"][:160] not in samples
+                        ):
+                            samples.append(line["source"][:160])
+            elif u.speaker and depth > 0:
                 speakers[u.speaker] = characters[u.speaker]
-            mask, _ = text.protect(u.text)
+            mask, codes = text.protect(u.text)
+            hints = references.describe(u, codes, depth)
+            if (
+                u.state_context
+                or u.context.startswith("skills /")
+                or "usage_examples" in hints
+            ):
+                # Never borrow the previous or next record as evidence for this action.
+                prev = nxt = ""
             items.append(
                 dict(
                     id=i,
                     text=mask,
                     kind=u.kind,
-                    speaker=u.speaker[:120],
+                    speaker=dialogue.speaker_label(u)
+                    if u.kind == "dialogue"
+                    else u.speaker[:120],
                     context=u.context[:160],
                     before=prev,
                     after=nxt,
                     width=u.limit or profile.width,
+                    **hints,
+                    **(
+                        {
+                            "name_input": f"Use at most {u.name_limit} Latin letters, digits or spaces. The player must be able to type this exact name."
+                        }
+                        if u.name_limit and text.language(target) == "en"
+                        else {}
+                    ),
                     **(
                         {"correction": previous[k]["last_validation"]}
                         if previous.get(k, {}).get("last_validation") and not feedback
@@ -218,28 +344,100 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                     ),
                 )
             )
-            for term, translation in terms.items():
-                if term in u.text + u.speaker and len(relevant) < 40:
-                    relevant[term] = translation
+            if mixed:
+                items[-1]["scene"] = scene_ids[i]
+            phrase = u.text + u.speaker
+            for term, translation in glossary.matches(phrase):
+                if len(relevant) >= 40:
+                    break
+                if japanese_english and fidelity.contextual_term(term):
+                    continue
+                relevant[term] = translation
+        if depth >= 0:
+            scenes.describe(speakers, items)
         return text.messages(items, source, target, style, relevant, speakers, feedback)
 
     exhausted = 0
 
-    def batch(keys, feedback="", attempt=0, previous_limit=0):
-        nonlocal exhausted
-        check()
+    def prepare(keys, feedback="", previous_limit=0):
+        started = time.monotonic()
+        # Track only dialogue values actually used by the prepared prompt.
+        context = {}
+
+        def lookup(k):
+            if k not in context:
+                context[k] = translated_value(k)
+            return context[k]
+
         units = [rows[k][0] for k in keys]
-        msg = make_request(
-            keys,
-            feedback
-            or (
-                "Use plain display text that survives serialization"
-                if state.get("repair_attempts")
-                else ""
-            ),
+        correction = feedback or (
+            "Use plain display text that survives serialization"
+            if state.get("repair_attempts")
+            else ""
         )
         limit = inference.output_limit(profile, units, previous_limit)
-        prompt_cost = inference.cost_bound(msg)
+        for depth in (8, 6, 4, 3, 2, 1, 0, -1):
+            check()
+            context.clear()
+            msg = make_request(keys, correction, depth, lookup)
+            prompt_cost = inference.cost_bound(msg)
+            if prompt_cost + limit <= profile.context:
+                break
+            if len(keys) > 1 and depth == 1:
+                break
+        progress.elapsed("preparation", started)
+        return PreparedBatch(units, limit, msg, prompt_cost, context)
+
+    def eligible(keys):
+        remaining = []
+        with lock:
+            for k in keys:
+                if draft and job.ids[k].revision != job.selection[k]:
+                    continue
+                if hasattr(job, "can_request") and not job.can_request(k):
+                    if k not in errors:
+                        issue(
+                            k,
+                            "Automatic recovery retry already used. Review this line.",
+                            "recovery",
+                        )
+                    continue
+                remaining.append(k)
+        return remaining
+
+    def batch(keys, feedback="", attempt=0, previous_limit=0, *, prepared=None):
+        while True:
+            check()
+            current = eligible(keys)
+            if not current:
+                return
+            try:
+                return send(
+                    current,
+                    feedback,
+                    attempt,
+                    previous_limit,
+                    prepared if current == keys else None,
+                )
+            except inference.Waiting:
+                # Explicit reset signals consume no validation retry. Rebuild
+                # the prompt after the wait, including any intervening edits.
+                prepared = None
+
+    def send(keys, feedback, attempt, previous_limit, prepared):
+        nonlocal exhausted
+        check()
+        if prepared is not None:
+            inference.wait_ready(job, check)
+            # A previous request or manual edit may have supplied new context
+            # during lookahead. Recalculate the fit if the prompt changed.
+            if any(
+                translated_value(k) != value for k, value in prepared.context.items()
+            ):
+                prepared = None
+        units, limit, msg, prompt_cost, context = prepared or prepare(
+            keys, feedback, previous_limit
+        )
         if prompt_cost + limit > profile.context:
             if len(keys) > 1:
                 mid = len(keys) // 2
@@ -255,8 +453,17 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
         failures = {}
         accepted = []
         category = "validation"
-        with progress.slot(job):
+        staged = [] if draft else None
+        with progress.slot(job) as sample:
+            if draft:
+                inference.wait_ready(job, check)
             check()
+            # A prompt may have waited behind a reset or a reduced cap.
+            if draft and (
+                eligible(keys) != keys
+                or any(translated_value(k) != value for k, value in context.items())
+            ):
+                raise inference.Waiting()
             start = time.monotonic()
 
             def record_attempt():
@@ -264,13 +471,29 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                 if hasattr(job, "attempts"):
                     job.attempts.update(keys)
 
+            rejected = False
+            validated = []
+            validating = None
             try:
                 reply = inference.request(
-                    job, lock, client, msg, prompt_cost + limit, record_attempt
+                    job,
+                    lock,
+                    client,
+                    msg,
+                    prompt_cost + limit,
+                    record_attempt,
+                    line_count=len(keys),
+                    keys=keys,
+                    progress=progress,
                 )
+                if draft:
+                    job.check_cancel()
+                validating = time.monotonic()
                 values = text.parse_reply(reply, len(keys))
                 for k, unit, value in zip(keys, units, values):
                     try:
+                        if japanese_english and k not in name_keys:
+                            value = references.clean(unit, value)
                         value = text.validate(
                             unit,
                             value,
@@ -279,11 +502,22 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                             unit.limit or profile.width,
                             warn_width=soft_width(unit),
                         )
-                        accept(k, value)
-                        accepted.append(unit.kind)
+                        # One focused retry when configured. A wording concern alone
+                        # must never make a structurally valid line unexportable.
+                        if (
+                            japanese_english
+                            and not attempt
+                            and profile.retries
+                            and (reason := fidelity.warning(unit, value))
+                        ):
+                            raise Retry(reason)
+                        validated.append((k, unit.kind, value))
                     except Retry as exc:
                         failures[k] = str(exc)
             except Retry as exc:
+                if draft:
+                    job.check_cancel()
+                rejected = isinstance(exc, RateLimited)
                 category = (
                     "provider"
                     if isinstance(exc, Transient)
@@ -292,12 +526,42 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                     else "protocol"
                 )
                 failures = dict.fromkeys(keys, str(exc))
+            if validating is not None:
+                progress.elapsed("validation", validating)
             with lock:
+                saving = time.monotonic()
+                with job.project.lock if draft else nullcontext():
+                    changed = (
+                        scenes.groups(
+                            k for k, v in context.items() if translated_value(k) != v
+                        )
+                        if draft
+                        else set()
+                    )
+                    for k, kind, value in validated:
+                        if draft and job.ids[k].revision != job.selection[k]:
+                            continue
+                        if changed and not scenes.groups([k]).isdisjoint(changed):
+                            failures[k] = (
+                                "Scene context changed. Translate with the updated context."
+                            )
+                            continue
+                        try:
+                            accept(k, value, staged)
+                            accepted.append(kind)
+                        except Retry as exc:
+                            failures[k] = str(exc)
+                    if staged:
+                        job.store_batch(staged)
+                    if not rejected and hasattr(job, "request_finished"):
+                        job.request_finished(keys)
+                progress.elapsed("save", saving)
                 progress.observe(
                     [u.kind for u in units],
                     accepted,
                     time.monotonic() - start,
                     category == "provider",
+                    sample,
                 )
                 if category != "provider":
                     exhausted = 0
@@ -319,13 +583,25 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                 job.save()
             return
         if category == "provider":
-            inference.backoff(job, profile, attempt)
+            inference.backoff(job, profile, attempt, check=check)
             batch(keys, feedback, attempt + 1, previous_limit)
         elif (
             category == "truncation"
             and inference.output_limit(profile, units, limit) > limit
         ):
             batch(keys, feedback, attempt + 1, limit)
+        elif (
+            draft
+            and category == "protocol"
+            and len(keys) > 2
+            and attempt + 1 < profile.retries
+        ):
+            # One malformed object should not turn a batch into dozens of
+            # serial requests. Preserve a final isolated attempt for each ID.
+            mid = len(keys) // 2
+            reason = next(iter(failures.values()))
+            batch(keys[:mid], reason, attempt + 1)
+            batch(keys[mid:], reason, attempt + 1)
         else:
             # Never guess which translation belongs to a missing or duplicate ID.
             # Retry only rejected rows, each with its own concrete correction.
@@ -338,11 +614,12 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
     def build_keys():
         for old in grouped[1]:
             unit = rows[old][0]
-            relevant = {t: v for t, v in terms.items() if t in unit.text + unit.speaker}
+            relevant = dict(glossary.matches(unit.text + unit.speaker))
             yield key(old, relevant, characters.get(unit.speaker, []))
 
     for index, group in enumerate(grouped):
-        if index:
+        glossary = Glossary(terms)
+        if index and not draft:
             # Retain rc1 row keys. The analysis cache only avoids re-matching
             # every glossary term against every line on subsequent passes.
             updated = dict(
@@ -360,7 +637,11 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
             if hasattr(job, "bind_rows"):
                 job.bind_rows(mapped)
             results.update(job.saved(set(group), config["fresh"]))
+        if scenes is None or (index and not draft):
+            scenes = dialogue.Scenes(docs, mapped, records)
         state["stage"] = "dialogue" if index else "glossary"
+        if index:
+            progress.new_phase()
         pending = []
         for k in group:
             check()
@@ -372,12 +653,16 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                 continue
             if k in results:
                 reason = text.overflow(unit, results[k], unit.limit or profile.width)
-                if (
-                    reason
-                    and not soft_width(unit)
-                    and not getattr(job, "reviewed_draft", False)
-                ):
+                invalid_name = (
+                    unit.name_limit
+                    and text.language(target) == "en"
+                    and results[k] != unit.text
+                    and text.keyboard_warning(results[k], unit.name_limit)
+                )
+                if not draft and (invalid_name or (reason and not soft_width(unit))):
                     del results[k]
+            if draft and k not in job.selection:
+                continue
             if k not in results:
                 if offline:
                     old = previous.get(k, {})
@@ -394,6 +679,15 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                     issue(k, str(exc), "validation")
                     continue
                 pending.append(k)
+        links = {}
+        if not index and state["engine"] in ("mv", "mz") and not offline:
+            # Only reuse exact terminology for empty slots. Explicit retranslations
+            # still reach the model, and existing human edits remain independent.
+            protected = {k for k in pending if draft and job.ids[k].value}
+            links = terminology.reuse_plan(rows, group, pending, results, protected)
+            if japanese_english:
+                fidelity.rank_links(rows, pending, links)
+            pending = [k for k in pending if k not in links]
         state["completed"] = len(results)
         progress.pending = Counter(rows[k][0].kind for k in pending)
         job.save()
@@ -401,6 +695,10 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
             try:
                 job.ensure_provider(profile)
             except Fault:
+                # Desktop hints are not error records. Its saved issues already
+                # live in the draft and must not be reinserted on cancellation.
+                if draft:
+                    raise
                 # A failed discovery did not attempt any pending translations.
                 state["errors"].extend(
                     e
@@ -408,33 +706,124 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
                     if k not in results and k not in errors
                 )
                 raise
+        # A split scene is a dependency, not just a hint in the prompt.
+        # Only the coordinator releases a continuation after its predecessor
+        # and any repairs have finished. Independent scenes can still overlap.
+        queue = SceneQueue(
+            scenes, scenes.chunks(pending, profile.batch, pack=bool(draft))
+        )
         with ThreadPoolExecutor(workers) as pool:
-            active = set()
-            for start in range(0, len(pending), profile.batch):
-                check()
-                active.add(pool.submit(batch, pending[start : start + profile.batch]))
-                if len(active) >= workers:
-                    done, active = wait(active, return_when=FIRST_COMPLETED)
+            active = {}
+            ahead = None
+            try:
+                while active or queue.ready or ahead:
+                    while (queue.ready or ahead) and len(active) < state[
+                        "effective_concurrency"
+                    ]:
+                        if draft:
+                            inference.wait_ready(job, check)
+                        check()
+                        if ahead:
+                            number, chunk, prepared = ahead
+                            ahead = None
+                        else:
+                            number, chunk = queue.take()
+                            prepared = None
+                        active[pool.submit(batch, chunk, prepared=prepared)] = number
+                    if not active:
+                        continue
+                    if (
+                        draft
+                        and queue.ready
+                        and not ahead
+                        and not any(f.done() for f in active)
+                    ):
+                        # One lookahead only. Do not acquire a slot, reserve
+                        # tokens or start a request until a worker is free.
+                        inference.wait_ready(job, check)
+                        number, chunk = queue.take()
+                        ahead = number, chunk, prepare(chunk)
+                    done, _ = wait(active, return_when=FIRST_COMPLETED)
                     for future in done:
                         future.result()
-            for future in active:
-                future.result()
+                        queue.finish(active.pop(future))
+            except BaseException as exc:
+                progress.abort(exc)
+                raise
         check()
+        while links:
+            # If an anchor fails, request a single replacement per family.
+            # Each pass consumes at least one row per remaining family.
+            staged = [] if draft else None
+            retry = {}
+            following = {}
+            for k, main in links.items():
+                if draft:
+                    job.wait_ready()
+                check()
+                value = translated_value(main)
+                if value:
+                    unit = rows[k][0]
+                    try:
+                        value = fidelity.adapt_rank(rows[main][0], value, unit)
+                        if value is None:
+                            raise Retry("Cannot safely derive this skill rank")
+                        mask, codes = text.protect(value)
+                        if codes != text.protect(unit.text)[1]:
+                            raise Retry("Stored label has different controls")
+                        checked = text.validate(
+                            unit, mask, source, target, unit.limit or profile.width
+                        )
+                        accept(k, checked, staged)
+                        continue
+                    except Retry:
+                        pass
+                if main in retry:
+                    following[k] = retry[main]
+                else:
+                    retry[main] = k
+            if staged:
+                job.wait_ready()
+                job.store_batch(staged)
+            progress.pending.update(rows[k][0].kind for k in retry.values())
+            for chunk in scenes.chunks(
+                list(retry.values()), profile.batch, pack=bool(draft)
+            ):
+                if draft:
+                    job.wait_ready()
+                if hasattr(job, "ensure_provider"):
+                    job.ensure_provider(profile)
+                batch(chunk)
+            links = following
+        if draft:
+            job.save()
         if index == 0:
             for k in group:
-                if k in results and translatable(rows[k][0].text):
-                    terms.setdefault(rows[k][0].text, results[k])
+                value = translated_value(k)
+                if value and translatable(rows[k][0].text):
+                    terms.setdefault(rows[k][0].text, value)
             state["glossary_size"] = len(terms)
 
+    if draft:
+        # The editable project validates widths in its view and exports from
+        # saved edits. Do not rebuild a second, unused game-sized change map.
+        return
     for k, value in results.items():
         unit = rows[k][0]
+        if japanese_english and (reason := fidelity.warning(unit, value)):
+            state["fidelity_warnings"].append(
+                dict(unit=k, reason=reason, locations=locations[k])
+            )
         if soft_width(unit) and (reason := text.overflow(unit, value, profile.width)):
             state["width_warnings"].append(
                 dict(unit=k, reason=reason, locations=locations[k])
             )
+    state["fidelity_warning_count"] = len(state["fidelity_warnings"])
     state["width_warning_count"] = len(state["width_warnings"])
     state["warning_count"] = (
-        len(state.get("warnings", [])) + state["width_warning_count"]
+        len(state.get("warnings", []))
+        + state["width_warning_count"]
+        + state["fidelity_warning_count"]
     )
     if errors and not allow_partial:
         raise Unresolved(
@@ -445,9 +834,10 @@ def translate(job, docs, profile, *, offline=False, allow_partial=False):
             seen = {}
             for k in name_keys:
                 name = results.get(k, rows[k][0].text)
-                if name in seen and seen[name] != rows[k][0].text:
-                    raise Fault("Source fallback would change an actor name comparison")
-                seen[name] = rows[k][0].text
+                if terminology.collision(seen, name_keys[k], rows[k][0].text, name):
+                    raise Fault(
+                        "Source fallback would change a name or option comparison"
+                    )
         state["skipped"] = list(errors.values())
         state["skipped_count"] = len(errors)
         state["skipped_locations"] = sum(locations[k] for k in errors)

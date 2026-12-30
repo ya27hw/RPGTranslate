@@ -13,7 +13,7 @@ node -p "Object.keys(require('./build/meta.json').inputs)"
 
 Compare the regenerated `codec.cjs` and `NOTICE.txt` byte for byte to the distributed files. Only the bridge and [rpgrt 0.3.1](https://github.com/johannschopplich/rpgrt) enter the bundle. The rpgrt license includes attribution for the generated [liblcf](https://github.com/EasyRPG/liblcf) tables. esbuild is a build dependency. Python handles code pages, so the optional rpgrt encoding module and its dependencies are excluded.
 
-From the project root, run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_legacy.py`.
+From the project root, run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_legacy.py`. Run `PYTHONPATH=src python3 tests/test_legacy.py /path/to/TestGame` against a separate [EasyRPG TestGame](https://github.com/EasyRPG/TestGame) checkout to test every LCF file in the 2000 and 2003 suites. The latter prefixes all editable strings in temporary files to stress length updates, then reverses the edits and compares bytes. It never launches or distributes the samples.
 
 ## Editing limits
 

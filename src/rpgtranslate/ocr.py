@@ -118,6 +118,7 @@ def translate_image(a):
         a.profile,
         profile.url,
         profile.key_env,
+        profile.strata_profile,
         profile.model,
         profile.width,
     )

@@ -8,18 +8,25 @@ from .base import Document, Unit
 from . import wolf_binary as w
 
 
-def parse(path, engine, encoding=None):
+def parse(path, engine, encoding=None, *, project=None):
     skipped = Counter()
+    scenes = {}
 
     def extract(commands, prefix):
-        for cmd in commands:
+        segment = 0
+        for i, cmd in enumerate(commands):
+            if cmd.cid != w.CID_MESSAGE:
+                segment = i + 1
+            else:
+                for slot in w.command_text_slots(cmd):
+                    scenes[f"{prefix}/{i}/string_args/{slot}"] = f"{prefix}/{segment}"
             slots = w.command_text_slots(cmd)
             if any(s.strip() and i not in slots for i, s in enumerate(cmd.string_args)):
                 skipped[cmd.cid] += 1
         return w.iter_command_texts(commands, prefix)
 
     entries = []
-    project = path.with_suffix(".project")
+    project = project or path.with_suffix(".project")
     if path.suffix.lower() == ".mps":
         data = w.WolfMap.read(path)
         for i, event in enumerate(data.events):
@@ -50,6 +57,7 @@ def parse(path, engine, encoding=None):
             "term" if k.startswith("types/") else "dialogue",
             k.rsplit("/commands", 1)[0],
             encoding=codec,
+            scene=scenes.get(k, ""),
         )
         for k, v in entries
         if v.strip()

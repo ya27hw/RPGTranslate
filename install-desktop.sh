@@ -29,6 +29,7 @@ QT_QPA_PLATFORM=offscreen "$envdir/bin/python" -I - "$link" "$entry" <<'PY'
 from pathlib import Path
 import os, sys, tempfile
 from rpgtranslate.gui import window
+from rpgtranslate.gui.background import install_autostart
 
 app = window.application()
 view = window.Window()
@@ -42,6 +43,7 @@ exe = Path(sys.executable).with_name("rpgtranslate-gui")
 assert icon.is_file() and os.access(exe, os.X_OK)
 if any(c in str(link) for c in '\\"$\x60%\r\n'):
     raise SystemExit("Unsupported home path for desktop launcher")
+install_autostart(link)
 with tempfile.TemporaryDirectory(dir=link.parent) as temp:
     staged = Path(temp) / "gui"
     staged.symlink_to(exe)

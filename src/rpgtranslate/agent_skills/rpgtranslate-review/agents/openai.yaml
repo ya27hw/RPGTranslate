@@ -1,0 +1,4 @@
+interface:
+  display_name: "RPGTranslate Review"
+  short_description: "Check translated scenes for meaning, voice and context"
+  default_prompt: "Use $rpgtranslate-review to audit my bilingual export for changes in meaning, character voice and tone."

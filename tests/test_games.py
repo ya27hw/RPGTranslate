@@ -73,3 +73,35 @@ class Games(unittest.TestCase):
         self.assertEqual(
             next(iter(games.scan(self.r)[1].values())).units[0].text, "Welcome!"
         )
+
+    def test_wolf_mixed_case_schema(self):
+        folder = self.r / "Data" / "BasicData"
+        folder.mkdir(parents=True)
+        schema = folder / "DATA.PROJECT"
+        binary = folder / "Data.dat"
+        fields = [
+            wb.Field("Text", index_info=2000),
+            wb.Field("Reference", type=1, index_info=2001),
+        ]
+        data = wb.WolfDatabase(
+            [
+                wb.DbType(
+                    "Items",
+                    fields,
+                    [wb.DataRecord("Row", [], ["Herb", "Asset"])],
+                    "",
+                    2,
+                )
+            ]
+        )
+        data.write(schema, binary)
+        original = schema.read_bytes()
+        _, docs = games.scan(self.r)
+        doc = docs["Data/BasicData/Data.dat"]
+        self.assertEqual([u.text for u in doc.units], ["Herb"])
+        binary.write_bytes(doc.render({doc.units[0].key: "Leaf"}))
+        self.assertEqual(
+            wb.WolfDatabase.read(schema, binary).types[0].data[0].string_values,
+            ["Leaf", "Asset"],
+        )
+        self.assertEqual(schema.read_bytes(), original)

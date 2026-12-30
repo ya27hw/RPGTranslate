@@ -33,4 +33,8 @@ class Text(unittest.TestCase):
             with self.assertRaises(Retry):
                 parse_reply(r, 1)
         with self.assertRaises(ValueError):
-            Profile(url="https://example.org/v1?secret=invalid").validate()
+            Profile(url="https://example.org/v1", strata_profile="private").validate()
+
+    def test_halfwidth_japanese_and_chinese_punctuation(self):
+        self.assertEqual(detect("ｺﾝﾆﾁﾊ"), "ja")
+        self.assertEqual(detect("你好・世界"), "zh")

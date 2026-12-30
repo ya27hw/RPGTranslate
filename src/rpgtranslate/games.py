@@ -7,7 +7,7 @@ import stat
 import tempfile
 import zipfile
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from importlib import import_module
 
@@ -215,18 +215,58 @@ def unpack(src, root):
 
 @contextmanager
 def source(path):
-    if path.is_dir():
-        list(inventory(path))
-        yield path
-    elif path.suffix.lower() in (".zip", ".nw") and zipfile.is_zipfile(path):
-        with tempfile.TemporaryDirectory() as d:
-            unpack(path, Path(d))
-            list(inventory(Path(d)))
-            yield Path(d)
-    else:
-        raise ValueError(
-            "Expected game directory or plain ZIP/package.nw. Protected packages require authorized unpacked data."
-        )
+    with ExitStack() as stack:
+        root = path
+        if not path.is_dir():
+            if path.suffix.lower() == ".rgss2a":
+                raise ValueError(
+                    "Open the folder containing the VX archive so the copy includes the other game files."
+                )
+            if path.suffix.lower() not in (".zip", ".nw") or not zipfile.is_zipfile(
+                path
+            ):
+                raise ValueError(
+                    "Expected game directory or plain ZIP/package.nw. Protected packages require authorized unpacked data."
+                )
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            unpack(path, root)
+        archives = [
+            p
+            for rel, p in inventory(root)
+            if rel.count("/") <= 3 and p.suffix.lower() == ".rgss2a"
+        ]
+        if archives:
+            from . import vx_archive
+
+            if len(archives) != 1:
+                raise ValueError("Multiple VX archives, select a single game directory")
+            archive = archives[0]
+            if identify(archive.parent):
+                raise ValueError("Ambiguous loose game data and VX archive")
+            if Path(tempfile.gettempdir()).resolve().is_relative_to(root.resolve()):
+                raise ValueError("Temporary storage must be outside the game folder")
+            tmp = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="rpgtranslate-vx-")
+            )
+            stage = Path(tmp) / "copy"
+            # New directories stay writable even for read-only inputs. Omit
+            # the archive only in this copy so VX sees the edited loose data.
+            stage.mkdir(mode=0o700)
+            for rel, original in inventory(root, include_dirs=True):
+                if original == archive:
+                    continue
+                target = stage / rel
+                if original.is_dir():
+                    target.mkdir()
+                else:
+                    shutil.copy2(original, target, follow_symlinks=False)
+            game = stage / archive.parent.relative_to(root)
+            vx_archive.unpack(archive, game, stage)
+            list(inventory(stage))
+            if locate(stage) != (game, "vx"):
+                raise ValueError("Multiple games, select a single directory")
+            root = stage
+        yield root
 
 
 def scan(root, encoding=None, inspect=True, codecs=None):
@@ -252,6 +292,21 @@ def scan(root, encoding=None, inspect=True, codecs=None):
     files = sorted(
         inventory(game), key=lambda item: (item[0].lower() != "rpg_rt.ldb", item[0])
     )
+    schemas = (
+        {rel.casefold(): p for rel, p in files if p.suffix.lower() == ".project"}
+        if engine == "wolf"
+        else {}
+    )
+    if engine in ("mv", "mz"):
+        from . import modern, nameboxes
+
+        plugins = {}
+        for rel, path in files:
+            if rel.casefold() == "js/plugins.js":
+                if path.stat().st_size > MAX_DATA:
+                    raise ValueError("Oversized plugin configuration")
+                plugins = modern.active_plugins(path)
+                break
     db_codec = None
     for rel, p in files:
         f = rel.casefold()
@@ -266,13 +321,14 @@ def scan(root, encoding=None, inspect=True, codecs=None):
                 f.startswith("data/") and f.count("/") == 1 and ext == ".json"
             ) or f == "js/plugins.js"
         elif engine == "wolf":
+            schema = (
+                schemas.get(rel[:-4].casefold() + ".project") if ext == ".dat" else None
+            )
             take = f.startswith("data/") and (
                 ext == ".mps"
                 or n == "commonevent.dat"
                 or (
-                    ext == ".dat"
-                    and n != "sysdatabasebasic.dat"
-                    and p.with_suffix(".project").is_file()
+                    ext == ".dat" and n != "sysdatabasebasic.dat" and schema is not None
                 )
             )
             if not take and ext == ".dat":
@@ -289,7 +345,16 @@ def scan(root, encoding=None, inspect=True, codecs=None):
             raise ValueError(f"Oversized data file {rel}")
         full = p.relative_to(root).as_posix()
         hint = (codecs or {}).get(full, encoding)
-        doc = parser(p, engine, hint)
+        if engine == "wolf" and schema is not None and n != "commonevent.dat":
+            if schema.stat().st_size > MAX_DATA:
+                raise ValueError("Oversized WOLF schema")
+            doc = parser(p, engine, hint, project=schema)
+        elif engine in ("mv", "mz"):
+            doc = parser(p, engine, hint, plugins=plugins)
+            if "yep_messagecore" in plugins:
+                doc = nameboxes.expand(doc)
+        else:
+            doc = parser(p, engine, hint)
         if legacy and not hint and doc.units:
             if ext == ".ldb":
                 db_codec = doc.units[0].encoding

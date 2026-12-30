@@ -1,6 +1,7 @@
-"""Synthetic legacy format records."""
+"""Synthetic data only. Pass an external EasyRPG TestGame checkout for the real-file sweep."""
 
 import base64
+import sys
 import tempfile
 import unittest
 import zlib
@@ -115,6 +116,17 @@ class Legacy(unittest.TestCase):
             self.assertEqual([u.key for u in again.units], [u.key for u in doc.units])
             self.assertEqual(again.render({u.key: u.text for u in doc.units}), MAP)
 
+    def test_codepage_aliases_and_halfwidth(self):
+        for alias in ("Windows-31J", "windows_31j", "WINDOWS31J"):
+            self.assertEqual(legacy._encoding(alias, []), "cp932")
+        with self.assertRaisesRegex(ValueError, "Unknown LCF encoding"):
+            legacy._encoding("Windows-31J-extra", [])
+        self.assertEqual(legacy._encoding("65001", []), "utf-8")
+        self.assertEqual(
+            legacy._encoding(None, [("a", "name", "ｶﾀｶﾅﾃｽﾄ".encode("cp932"))]), "cp932"
+        )
+        self.assertEqual(legacy._encoding(None, [("a", "name", b"caf\xe9")]), "cp1252")
+
     def test_encoding_and_tree(self):
         path = self.fixture("RPG_RT.lmt", TREE)
         self.fixture("rpg_rt.INI", b"[EasyRPG]\r\nEncoding = 932\r\n")
@@ -174,3 +186,49 @@ class Legacy(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "Node.js"),
         ):
             legacy.parse(path, "2000")
+
+
+def verify_testgame(directory):
+    """Modify a temporary copy of every editable file and verify byte-exact reversibility."""
+    from rpgtranslate.games import manifest, scan
+
+    case = unittest.TestCase()
+    for version in ("2000", "2003"):
+        game = directory / ("TestGame-" + version)
+        before = manifest(game)
+        info, docs = scan(game)
+        case.assertEqual(info["engine"], version)
+        case.assertGreater(info["units"], 0)
+        changed = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, doc in docs.items():
+                raw = (game / rel).read_bytes()
+                case.assertEqual(doc.render({}), raw, rel)
+                if not doc.units:
+                    continue
+                path = Path(tmp) / rel
+                edits = {u.key: "T" + u.text for u in doc.units}
+                path.write_bytes(doc.render(edits))
+                again = legacy.parse(path, version, doc.units[0].encoding)
+                case.assertEqual({u.key: u.text for u in again.units}, edits, rel)
+                case.assertEqual(
+                    again.render({u.key: u.text for u in doc.units}), raw, rel
+                )
+                changed += 1
+        case.assertEqual(before, manifest(game))
+        print(
+            version,
+            len(docs),
+            "unchanged round trips,",
+            changed,
+            "edited files,",
+            info["units"],
+            "edits",
+        )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and Path(sys.argv[1]).is_dir():
+        verify_testgame(Path(sys.argv[1]))
+    else:
+        unittest.main()

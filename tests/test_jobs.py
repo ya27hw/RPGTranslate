@@ -181,10 +181,25 @@ class Jobs(unittest.TestCase):
         self.assertEqual(jobs.Job(jid).run()["status"], "complete")
 
     def test_concurrent(self):
+        # Two independent dialogue pages are eligible for parallel requests.
+        path = self.game / "data/Map001.json"
+        data = json.loads(path.read_text())
+        pages = data["events"][1]["pages"]
+        lines = pages[0]["list"]
+        pages.append(dict(list=[lines[2], lines.pop()]))
+        path.write_text(json.dumps(data))
         self.server.delay = 0.05
         provider.configure("test", dict(concurrency=2))
         self.assertEqual(jobs.Job(self.create()).run()["status"], "complete")
         self.assertEqual(self.server.peak, 2)
+
+    def test_concurrent_keeps_same_scene_in_order(self):
+        self.server.delay = 0.02
+        provider.configure("test", dict(concurrency=2))
+        self.assertEqual(jobs.Job(self.create()).run()["status"], "complete")
+        self.assertEqual(self.server.peak, 1)
+        previous = self.server.calls[-1]["lines"][0]["before"][-1]
+        self.assertEqual(previous["translation"], r"Hello\V[1]")
 
     def test_pin(self):
         jid = self.create()

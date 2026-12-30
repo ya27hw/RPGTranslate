@@ -1,0 +1,4 @@
+interface:
+  display_name: "RPGTranslate"
+  short_description: "Inspect games and manage RPGTranslate CLI jobs"
+  default_prompt: "Use $rpgtranslate to inspect my RPG Maker project and check for existing jobs before translating a separate copy."

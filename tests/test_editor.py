@@ -39,6 +39,59 @@ class DraftTests(unittest.TestCase):
         self.addCleanup(p.close)
         return p
 
+    def test_abrupt_worker_exit_preserves_committed_draft(self):
+        import subprocess
+        import sys
+
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os, sys
+from rpgtranslate.editor import Project
+p = Project(sys.argv[1],"fr")
+p.edit(0,"Ouvrir")
+p.flag(0)
+os._exit(23)
+""",
+                str(self.source),
+            ],
+            timeout=15,
+        )
+        self.assertEqual(child.returncode, 23)
+        project = self.project()
+        self.assertEqual(project.rows[0].value, "Ouvrir")
+        self.assertTrue(project.rows[0].flagged)
+        self.assertEqual(games.manifest(self.source), self.before)
+
+    def test_existing_draft_survives_language_detection_change(self):
+        (self.source / "data/Items.json").write_text('[null,{"name":"你好・世界"}]')
+        p = editor.Project(self.source, "fr", "ja")
+        p.edit(0, "Bonjour")
+        p.close()
+        reopened = self.project()
+        self.assertEqual(reopened.id, p.id)
+        self.assertEqual(reopened.rows[0].value, "Bonjour")
+
+    def test_review_roundtrip(self):
+        import csv
+
+        p = self.project()
+        value = '日本語, "test"\n\\V[1]'
+        p.update_rows([(p.rows[0], value)])
+        with self.assertRaises(provider.Fault):
+            p.export_csv(self.source / "review.csv")
+        p.export_csv(self.out)
+        with self.out.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(rows[0]["translated"], value)
+        self.assertEqual(len(rows), len(p.by_location))
+        p.reset_translations()
+        p.close()
+        self.assertEqual(self.project().done, 0)
+        self.assertEqual(games.manifest(self.source), self.before)
+
     def test_manual_restart_and_readback(self):
         with patch.object(provider.Profile, "request", side_effect=AssertionError):
             p = self.project()

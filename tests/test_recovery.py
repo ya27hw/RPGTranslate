@@ -80,6 +80,13 @@ class Recovery(unittest.TestCase):
     def cli(self, command, *args):
         return dispatch(parser().parse_args([command, self.jid, *args]))
 
+    def test_missing_load_status_keeps_cli_contract_and_discovery(self):
+        listed = dispatch(parser().parse_args(["models", "--profile", "local"]))
+        self.assertIs(listed["models"][0]["loaded"], False)
+        checked = dispatch(parser().parse_args(["doctor", "--profile", "local"]))
+        self.assertEqual(checked["model"], "pinned")
+        self.assertFalse(self.calls)
+
     def test_blocked_report_and_offline_fallback(self):
         original = games.manifest(self.game)
         self.answers = [["Hello", "", "Goodnight"]]
@@ -411,6 +418,50 @@ class Recovery(unittest.TestCase):
 
 
 class Transport(unittest.TestCase):
+    def test_load_status_and_model_selection(self):
+        # A missing load flag is normal for OpenAI-compatible APIs.
+        cfg = provider.Profile()
+        with patch.object(
+            provider.Profile,
+            "request",
+            return_value={
+                "data": [
+                    {"id": "ordinary"},
+                    {"id": "unavailable", "loaded": False},
+                    {
+                        "id": "ready",
+                        "status": {"value": "loaded"},
+                        "context_length": 4096,
+                    },
+                ]
+            },
+        ):
+            cfg.check_model()
+        self.assertEqual((cfg.model, cfg.context), ("ready", 4096))
+        for unavailable in (
+            {"loaded": False, "data": [{"id": "demo"}]},
+            {"data": [{"id": "demo", "status": {"value": "unloaded"}}]},
+        ):
+            with (
+                self.subTest(response=unavailable),
+                patch.object(provider.Profile, "request", return_value=unavailable),
+                self.assertRaisesRegex(provider.Fault, "No model loaded"),
+            ):
+                provider.Profile(model="demo").check_model()
+
+    def test_explicit_id_only_bypasses_unsupported_discovery(self):
+        cfg = provider.Profile(model="demo")
+        for code in (404, 405):
+            with patch.object(
+                provider.Profile,
+                "request",
+                side_effect=provider.Fault(f"Provider HTTP {code}"),
+            ):
+                self.assertEqual(cfg.check_model(), "unsupported")
+        with patch.object(provider.Profile, "request", return_value={"data": []}):
+            with self.assertRaisesRegex(provider.Fault, "No models listed"):
+                cfg.check_model()
+
     def test_http_failure_closes_response_before_retry(self):
         import io
         import urllib.error

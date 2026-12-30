@@ -240,6 +240,34 @@ class ModernTests(unittest.TestCase):
         )
         self.assertEqual({u.kind for u in doc.units}, {"quest"})
 
+    def test_more_display_literals(self):
+        commands = [
+            command(355, '$gameMessage.addText("One");'),
+            command(355, "window.confirm('Two')"),
+            command(355, "confirm(variable)"),
+            command(
+                357,
+                "Demo",
+                "show",
+                "",
+                {
+                    "Tooltip": "Hint",
+                    "Button Label": "Go",
+                    "Subtitle": "Line",
+                    "ScriptTooltip": "call()",
+                },
+            ),
+        ]
+        doc = self.load("CommonEvents.json", [{"list": commands}])
+        self.assertEqual(
+            [u.text for u in doc.units], ["One", "Two", "Hint", "Go", "Line"]
+        )
+        raw = doc.render({u.key: "I'm here" for u in doc.units})
+        again = self.load("CommonEvents.json", raw)
+        self.assertEqual([u.text for u in again.units], ["I'm here"] * 5)
+        self.assertIn(b"confirm(variable)", raw)
+        self.assertIn(b"call()", raw)
+
     def test_safe_script_replacement_stays_inside_literal(self):
         commands = [
             command(355, r"""  $gameMessage.add('She\'s "here"'); """),

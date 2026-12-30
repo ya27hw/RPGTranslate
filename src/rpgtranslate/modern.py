@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from .base import Document, Unit
+from .base import SCENE_BREAKS, Document, Unit
 
 
 def _require(condition, msg="malformed RPG Maker data"):
@@ -91,12 +91,107 @@ _DATABASE = {
     "states": "term",
 }
 
+_STATE_MESSAGES = {
+    "message1": "Applied to actor",
+    "message2": "Applied to enemy",
+    "message3": "Ongoing status",
+    "message4": "Status removed",
+}
+_PARAMETERS = (
+    "max HP",
+    "max MP",
+    "attack",
+    "defense",
+    "magic attack",
+    "magic defense",
+    "agility",
+    "luck",
+)
+
+
+def _state_context(record, field):
+    """Describe stock MV/MZ state fields only. Never forward notes or scripts."""
+    parts = [_STATE_MESSAGES[field]]
+    name = record.get("name")
+    if isinstance(name, str):
+        # Quote the original display name as data, separate from the message.
+        name = " ".join(name[:80].split())
+        if name:
+            parts.append("State name: " + json.dumps(name, ensure_ascii=False))
+
+    # Trait 21 scales a base parameter. Games can rename the default slots.
+    # Do not infer a net effect from contradictory rates or plugin traits.
+    traits = record.get("traits")
+    lower, higher = set(), set()
+    if isinstance(traits, list) and len(traits) <= 128:
+        for trait in traits:
+            if not isinstance(trait, dict) or trait.get("code") != 21:
+                continue
+            slot, rate = trait.get("dataId"), trait.get("value")
+            if type(slot) is not int or not 0 <= slot < len(_PARAMETERS):
+                continue
+            if type(rate) not in (int, float) or rate < 0 or rate == 1:
+                continue
+            (lower if rate < 1 else higher).add(slot)
+    for label, slots in (("Reduced", lower - higher), ("Raised", higher - lower)):
+        if slots:
+            names = ", ".join(_PARAMETERS[i] for i in sorted(slots))
+            parts.append(f"{label} (default stat names): {names}")
+
+    timing = record.get("autoRemovalTiming")
+    if type(timing) is int and timing in (1, 2):
+        when = "action end" if timing == 1 else "turn end"
+        lo, hi = record.get("minTurns"), record.get("maxTurns")
+        if type(lo) is int and type(hi) is int and 1 <= lo <= hi <= 9999:
+            duration = str(lo) if lo == hi else f"{lo}-{hi}"
+            when += f" ({duration} {'turn' if hi == 1 else 'turns'})"
+        parts.append("Auto-removal: " + when)
+    if record.get("removeAtBattleEnd") is True:
+        parts.append("Removed at battle end")
+    return ". ".join(parts) + "."
+
+
 _PLUGIN_COMMENT = re.compile(r"\s+|//[^\r\n\u2028\u2029]*|/\*.*?\*/", re.DOTALL)
 _PLUGIN_HEADER = re.compile(r"(?:var|let|const)\s+\$plugins\s*=\s*")
+_CONFIG_GROUPS = (
+    ("NumberOptions", "数値項目"),
+    ("StringOptions", "文字項目"),
+    ("SwitchOptions", "スイッチ項目"),
+    ("VolumeOptions", "音量項目"),
+)
+_INPUT_CAPTIONS = {
+    "text" + suffix
+    for suffix in (
+        "Apply",
+        "Rollback",
+        "Default",
+        "ChangeLayout",
+        "Exit",
+        "Empty",
+        "OK",
+        "Cancel",
+        "Shift",
+        "Menu",
+        "Pageup",
+        "Pagedown",
+        "Escape",
+        "Symbol6",
+        "Symbol7",
+        "Symbol8",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "KeyUp",
+        "KeyDown",
+        "KeyLeft",
+        "KeyRight",
+    )
+}
 _PLUGIN_TEXT = re.compile(
     r"(?:[a-z0-9]*?(?:text|title|label|description|message|caption|help|"
     r"objective|summary|prompt|commandname|displayname|questname|menuname|"
-    r"dialogue|greeting|hint|choice)s?[0-9]*)"
+    r"dialogue|greeting|hint|tooltip|choice)s?[0-9]*)"
 )
 _PLUGIN_CONTAINER = {
     "quest",
@@ -113,7 +208,7 @@ _PLUGIN_CONTAINER = {
     "rewards",
 }
 _SCRIPT_CALL = re.compile(
-    r"""[ \t]*(?P<call>\$gameMessage\.(?:add|setSpeakerName)|(?:window\.)?alert)"""
+    r"""[ \t]*(?P<call>\$gameMessage\.(?:add|addText|setSpeakerName)|(?:window\.)?(?:alert|confirm))"""
     r"""[ \t]*\([ \t]*(?P<literal>"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')"""
     r"""[ \t]*\)[ \t]*;?[ \t]*"""
 )
@@ -138,11 +233,73 @@ def _records(items):
             yield index, record
 
 
+def _plain_caption(value):
+    """Only simple display literals from the plugin's known parameter schema."""
+    return (
+        isinstance(value, str)
+        and value == value.strip()
+        and any(c.isalpha() for c in value)
+        and len(value.splitlines()) == 1
+        and not re.search(
+            r"\\|[{}<>]|\$\w|(?:^|\s)(?:https?://|(?:img|audio|js|data)/)"
+            r"|\.(?:png|jpe?g|webp|ogg|m4a|wav|webm|mp4|js|json)$",
+            value,
+            re.IGNORECASE,
+        )
+        and not value.startswith(("[", '"'))
+    )
+
+
+def _option_lists(params):
+    """CustomizeConfigItem reads arrays of JSON-encoded structs, in alias order."""
+    for aliases in _CONFIG_GROUPS:
+        field = next((name for name in aliases if params.get(name)), None)
+        if not field:
+            continue
+        try:
+            raw = params[field]
+            _require(isinstance(raw, str))
+            options = _Json(raw, len(raw) - len(raw.lstrip()))
+            _require(isinstance(options.root, list))
+            structs = []
+            for entry in options.root:
+                _require(isinstance(entry, str))
+                item = _Json(entry, len(entry) - len(entry.lstrip()))
+                _require(isinstance(item.root, dict))
+                structs.append(item)
+        except (ValueError, RecursionError):
+            yield field, None, []
+        else:
+            yield field, options, structs
+
+
+def _command_word(value):
+    # MV's command356 splits on ASCII spaces, and both plugins use args[0].
+    # Use a visible nonbreaking space in the command and its matching key.
+    _require(
+        _plain_caption(value) and "\t" not in value,
+        "invalid plugin argument",
+    )
+    return value.replace(" ", "\u00a0")
+
+
+def _write_child(child):
+    def render(values):
+        edited = child.render(values)
+        return edited if edited != child.source else None
+
+    return render
+
+
 class _Extractor:
-    def __init__(self, data, stem):
+    def __init__(self, data, stem, plugins):
         self.data = data
         self.stem = stem
+        self.plugins = plugins
         self.units = []
+        self.extra = []
+        self.option_keys = {}
+        self.name_inputs = []
         self.warnings = []
 
     def warn(self, path, reason):
@@ -151,18 +308,41 @@ class _Extractor:
         elif len(self.warnings) == 100:
             self.warnings.append("Additional warnings suppressed for this file")
 
-    def add(self, path, text, kind, *, speaker="", target=None, prefix=(), encode=None):
+    def add(
+        self,
+        path,
+        text,
+        kind,
+        *,
+        speaker="",
+        scene="",
+        target=None,
+        prefix=(),
+        encode=None,
+        plugin_field="",
+        actor_id=0,
+        compares_name=False,
+        state_context="",
+    ):
         _require(isinstance(text, str), f"expected text at {_pointer(path)}")
         if not text.strip():
             return None
         key = _pointer(prefix + path)
-        self.units.append(
+        destination = self.extra if plugin_field else self.units
+        label = "script " if encode else ""
+        if plugin_field:
+            label = f"plugin field {plugin_field} "
+        destination.append(
             Unit(
                 key,
                 text,
                 kind,
-                ("script " if encode else "") + f"{self.stem} {key}",
+                f"{label}{self.stem} {key}",
                 speaker,
+                scene=scene,
+                actor_id=actor_id if type(actor_id) is int and actor_id > 0 else 0,
+                compares_name=compares_name,
+                state_context=state_context,
             )
         )
         target = target or self.data
@@ -188,7 +368,25 @@ class _Extractor:
             for i, record in _records(root):
                 for field, kind in fields.items():
                     if field in record:
-                        self.add((i, field), record[field], kind)
+                        actor = (
+                            record.get("id", i)
+                            if self.stem == "actors" and field == "name"
+                            else 0
+                        )
+                        state_context = ""
+                        if (
+                            self.stem == "states"
+                            and field in _STATE_MESSAGES
+                            and record[field]
+                        ):
+                            state_context = _state_context(record, field)
+                        self.add(
+                            (i, field),
+                            record[field],
+                            kind,
+                            actor_id=actor,
+                            state_context=state_context,
+                        )
                 if record.get("note"):
                     self.warn((i, "note"), "custom note metadata left intact")
         elif self.stem == "system":
@@ -224,7 +422,12 @@ class _Extractor:
                     continue
                 params = plugin.get("parameters")
                 _require(isinstance(params, dict), "expected plugin parameters")
-                self.plugin(params, (i, "parameters"), self.data)
+                keys = self.plugin_fields(plugin, params, (i, "parameters"))
+                self.plugin(
+                    {k: v for k, v in params.items() if k not in keys},
+                    (i, "parameters"),
+                    self.data,
+                )
         elif "quest" in self.stem:
             self.plugin(root, (), self.data, quest=True)
         elif self.stem in {"mapinfos", "animations", "tilesets"}:
@@ -233,7 +436,56 @@ class _Extractor:
                 self.warn((), "custom note metadata left intact")
         else:
             self.warn((), "unsupported database")
-        return self.units
+        return self.units + self.extra
+
+    def plugin_fields(self, plugin, params, prefix):
+        """Avoid interpreting IDs, scripts, file paths, or generic 'Name' keys."""
+        name = plugin.get("name")
+        if not isinstance(name, str) or plugin.get("status") is not True:
+            return set()
+        name = name.casefold()
+        if name == "customizeconfigitem":
+            for field, options, structs in _option_lists(params):
+                location = prefix + (field,)
+                if options is None:
+                    self.warn(location, "invalid option list left intact")
+                    continue
+                for j, item in enumerate(structs):
+                    value = item.root.get("Name")
+                    if not _plain_caption(value):
+                        self.warn(
+                            location + (j,), "unsupported option label left intact"
+                        )
+                        continue
+                    key = self.add(
+                        ("Name",),
+                        value.replace("\u00a0", " "),
+                        "config_option",
+                        target=item,
+                        prefix=location + ("@json", j, "@json"),
+                        encode=_command_word,
+                        plugin_field="config",
+                    )
+                    self.option_keys[key] = value
+                    options.edits[(j,)] = _write_child(item)
+                if options.edits:
+                    self.data.edits[location] = _write_child(options)
+            return {key for aliases in _CONFIG_GROUPS for key in aliases}
+        keys = {
+            "mano_inputconfig": _INPUT_CAPTIONS,
+            "tmgreedshop": {"greedCommand"},
+        }.get(name, set())
+        for key, value in params.items():
+            if key in keys and _plain_caption(value):
+                self.add(
+                    prefix + (key,),
+                    value,
+                    "menu",
+                    plugin_field="shop" if name == "tmgreedshop" else "input",
+                )
+            elif key in keys and value:
+                self.warn(prefix + (key,), "unsupported caption left intact")
+        return keys
 
     def terms(self, value, path):
         if isinstance(value, list):
@@ -263,6 +515,8 @@ class _Extractor:
         _require(isinstance(commands, list), "expected command array")
         choices = {}
         speaker = ""
+        segment = 0
+        level = 0
         for i, command in enumerate(commands):
             _require(isinstance(command, dict), "expected command object")
             code, params = command.get("code"), command.get("parameters", [])
@@ -274,6 +528,10 @@ class _Extractor:
                 and indent >= 0,
                 "invalid event command",
             )
+            if indent != level or code in SCENE_BREAKS:
+                segment = i
+                level = indent
+                speaker = ""
             here = path + (i, "parameters")
             if code != 401:
                 speaker = ""
@@ -282,13 +540,33 @@ class _Extractor:
                 self.add(here + (4,), speaker, "name")
             elif code in {401, 405}:
                 _require(params)
-                self.add(here + (0,), params[0], "dialogue", speaker=speaker)
+                self.add(
+                    here + (0,),
+                    params[0],
+                    "dialogue",
+                    speaker=speaker,
+                    scene=f"{_pointer(path)}:{segment}",
+                )
+            elif code == 303 and len(params) >= 2:
+                if all(type(p) is int and p > 0 for p in params[:2]):
+                    self.name_inputs.append((params[0], params[1]))
             elif code == 111 and len(params) >= 4 and params[0] == 4 and params[2] == 1:
                 self.warn(here, "Actor names are compared in event conditions")
-                self.add(here + (3,), params[3], "name")
+                self.add(
+                    here + (3,),
+                    params[3],
+                    "name",
+                    actor_id=params[1],
+                    compares_name=True,
+                )
             elif code in {320, 324, 325}:
                 _require(len(params) > 1)
-                self.add(here + (1,), params[1], "profile" if code == 325 else "name")
+                self.add(
+                    here + (1,),
+                    params[1],
+                    "profile" if code == 325 else "name",
+                    actor_id=params[0] if code == 320 else 0,
+                )
             elif code == 102:
                 _require(params and isinstance(params[0], list))
                 choices[indent] = [
@@ -331,6 +609,31 @@ class _Extractor:
                 self.warn(here, "custom command, comment or script left intact")
 
     def mv_command(self, source, path):
+        command, space, rest = source.partition(" ")
+        arg, sep, tail = rest.partition(" ")
+        if space and _plain_caption(arg):
+            kind = None
+            if command == "greedCommand" and "tmgreedshop" in self.plugins:
+                kind = "menu"
+            elif (
+                command.upper() in ("CC_UNLOCK", "オプション任意項目の隠し解除")
+                and isinstance(self.plugins, dict)
+                and arg in self.plugins.get("customizeconfigitem", ())
+            ):
+                kind = "config_option"
+            if kind:
+
+                def encode(value):
+                    return command + space + _command_word(value) + sep + tail
+
+                self.add(
+                    path,
+                    arg.replace("\u00a0", " "),
+                    kind,
+                    encode=encode,
+                    plugin_field="shop" if kind == "menu" else "config",
+                )
+                return
         # DrawTextPicture's text and final font size. Avoid guessing at other
         # positional formats where an extra word could become an argument.
         match = re.fullmatch(r"(D_TEXT +)(\S(?:[^\r\n]*\S)?)( +[0-9]+ *)", source)
@@ -427,12 +730,7 @@ class _Extractor:
                 depth=depth + 1,
             )
             if nested.edits:
-
-                def write_nested(values):
-                    edited = nested.render(values)
-                    return edited if edited != node else None
-
-                target.edits[path] = write_nested
+                target.edits[path] = _write_child(nested)
             return
         if not display or re.match(r"(?i)(?:https?://|(?:img|audio|js|data)/)", value):
             self.warn(location, "unrecognized plugin value left intact")
@@ -447,9 +745,7 @@ class _Extractor:
         self.add(path, node, kind, target=target, prefix=prefix)
 
 
-def parse(path: Path, engine: str, encoding: str | None = None) -> Document:
-    """Read UTF-8 game data. Never evaluate JavaScript or change the source file."""
-    _require(engine in {"mv", "mz"}, "expected mv or mz")
+def _read(path):
     _require(path.stat().st_size <= 64 * 1024 * 1024, "MV/MZ file exceeds 64 MiB")
     raw = path.read_bytes()
     codec = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
@@ -464,7 +760,41 @@ def parse(path: Path, engine: str, encoding: str | None = None) -> Document:
         start = header.end()
     try:
         data = _Json(source, start, plugin=plugin)
-        adapter = _Extractor(data, path.stem.lower())
+    except RecursionError as exc:
+        raise ValueError("JSON too deeply nested") from exc
+    return data, raw, codec
+
+
+def active_plugins(path: Path) -> dict[str, frozenset[str]]:
+    """Read enabled plugin IDs and known literal configuration lookup keys."""
+    data, _, _ = _read(path)
+    enabled = {}
+    for _, record in _records(data.root):
+        name = record.get("name")
+        if record.get("status") is not True or not isinstance(name, str):
+            continue
+        name = name.casefold()
+        keys = set()
+        if name == "customizeconfigitem":
+            params = record.get("parameters")
+            _require(isinstance(params, dict), "expected plugin parameters")
+            for _, _, structs in _option_lists(params):
+                for item in structs:
+                    value = item.root.get("Name")
+                    if _plain_caption(value):
+                        keys.add(value)
+        enabled[name] = frozenset(keys)
+    return enabled
+
+
+def parse(
+    path: Path, engine: str, encoding: str | None = None, *, plugins=frozenset()
+) -> Document:
+    """Read UTF-8 game data. Never evaluate JavaScript or change the source file."""
+    _require(engine in {"mv", "mz"}, "expected mv or mz")
+    data, raw, codec = _read(path)
+    try:
+        adapter = _Extractor(data, path.stem.lower(), plugins)
         units = adapter.extract()
         # The token index suffices for rendering. Release large numeric map arrays.
         del data.root
@@ -472,6 +802,7 @@ def parse(path: Path, engine: str, encoding: str | None = None) -> Document:
         raise ValueError("JSON too deeply nested") from exc
 
     original = {u.key: u.text for u in units}
+    option_keys = adapter.option_keys
 
     def render(values):
         changes = {}
@@ -484,6 +815,28 @@ def parse(path: Path, engine: str, encoding: str | None = None) -> Document:
             value.encode("utf-8")
             if original[key] != value:
                 changes[key] = value
+        # Compare actual command arguments, including the unchanged keys of a
+        # partial export. A visible space and a nonbreaking space may collapse.
+        seen = {}
+        for key, old in option_keys.items():
+            word = _command_word(changes[key]) if key in changes else old
+            _require(seen.setdefault(word, old) == old, "ambiguous option name")
         return data.render(changes).encode(codec) if changes else raw
 
-    return Document(units, render, adapter.warnings)
+    # Stock MV prepends a battler name directly to these fragments. Its second
+    # skill line stands alone. MZ formats complete templates with name slots.
+    prefixed = ()
+    if engine == "mv" and adapter.stem in ("skills", "states"):
+        prefixed = tuple(
+            u
+            for u in units
+            if u.kind == "message"
+            and (adapter.stem == "states" or u.key.endswith("/message1"))
+        )
+    return Document(
+        units,
+        render,
+        adapter.warnings,
+        name_inputs=tuple(adapter.name_inputs),
+        name_prefixed_messages=prefixed,
+    )

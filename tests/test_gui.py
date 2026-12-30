@@ -54,6 +54,37 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNotNone(w.project)
         self.assertEqual(w.project.target, "fr")
 
+    def test_review_and_reset(self):
+        import csv
+
+        w = self.w
+        p = w.project
+        p.edit(0, "Ouvrir")
+        p.flag(0)
+        w.sync_changes()
+        w.status.setCurrentIndex(2)
+        w.filter_rows()
+        dest = self.base / "review.csv"
+        with patch.object(
+            window.QFileDialog, "getSaveFileName", return_value=(str(dest), "")
+        ):
+            w.actions["csv"].trigger()
+        with dest.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(
+            [(r["original"], r["translated"]) for r in rows],
+            [("Open", "Ouvrir"), ("Total: %1", "")],
+        )
+        w.actions["reset_all"].trigger()
+        self.assertEqual(p.done, 1)
+        self.notice.return_value = True
+        w.actions["reset_all"].trigger()
+        self.assertEqual(p.done, 0)
+        self.assertFalse(w.model.indices)
+        self.assertTrue(p.rows[0].flagged)
+        self.assertFalse(w.last_edit)
+        self.assertFalse(w.translation.toPlainText())
+
     def dispose(self):
         self.wait(self.w)
         self.notice.return_value = True
@@ -168,6 +199,73 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(saved_dialog.model.currentText(), "sample")
         self.assertTrue(saved_dialog.url.isReadOnly())
 
+    def test_discovery_without_a_model_can_be_rechecked(self):
+        provider.configure("local", dict(model="demo", strata_profile="mock"))
+        dialog = Connection(self.w, "local")
+        self.addCleanup(dialog.close)
+        responses = [
+            {"data": []},
+            {"data": [{"id": "demo", "loaded": False}]},
+            {"data": [{"id": "demo", "loaded": True}]},
+        ]
+        with (
+            patch("rpgtranslate.gui.connection.notice", return_value=True),
+            patch.object(provider.Profile, "request", side_effect=responses) as get,
+        ):
+            for message in ("No models listed", "No model loaded"):
+                dialog.discover.click()
+                self.wait(dialog)
+                self.assertIn(message, dialog.status.text())
+                self.assertIn("Find models", dialog.status.text())
+                self.assertFalse(dialog.use.isEnabled())
+                self.assertTrue(dialog.discover.isEnabled())
+                self.assertEqual(dialog.model.currentText(), "demo")
+                self.assertEqual(dialog.model.count(), 0)
+            dialog.discover.click()
+            self.wait(dialog)
+            self.assertTrue(dialog.use.isEnabled())
+            dialog.use.click()
+            self.assertEqual(dialog.selection[1].model, "demo")
+            self.assertEqual([c.args for c in get.call_args_list], [("/models",)] * 3)
+        self.assertEqual(provider.load("local").model, "demo")
+
+    def test_unloaded_saved_choice_requires_an_explicit_change(self):
+        provider.configure("saved", dict(model="previous"))
+        dialog = Connection(self.w, "saved")
+        self.addCleanup(dialog.close)
+        data = [{"id": "previous", "loaded": False}, {"id": "ready", "loaded": True}]
+        with (
+            patch("rpgtranslate.gui.connection.notice", return_value=True),
+            patch.object(provider.Profile, "request", return_value={"data": data}),
+        ):
+            dialog.discover.click()
+            self.wait(dialog)
+        self.assertEqual(dialog.model.currentText(), "previous")
+        self.assertFalse(dialog.use.isEnabled())
+        self.assertEqual(dialog.model.count(), 1)
+        self.assertEqual(dialog.model.itemText(0), "ready")
+        dialog.model.setCurrentIndex(0)
+        self.assertTrue(dialog.use.isEnabled())
+        dialog.use.click()
+        self.assertEqual(dialog.selection[1].model, "ready")
+        self.assertEqual(provider.load("saved").model, "previous")
+
+    def test_empty_discovery_is_scoped_to_the_checked_provider(self):
+        dialog = Connection(self.w)
+        self.addCleanup(dialog.close)
+        with (
+            patch("rpgtranslate.gui.connection.notice", return_value=True),
+            patch.object(provider.Profile, "request", return_value={"data": []}) as get,
+        ):
+            dialog.discover.click()
+            self.wait(dialog)
+            self.assertFalse(dialog.model.isEnabled())
+            self.assertFalse(dialog.use.isEnabled())
+            dialog.url.setText("http://127.0.0.1:8888/v1")
+            self.assertTrue(dialog.model.isEnabled())
+            self.assertTrue(dialog.use.isEnabled())
+            get.assert_called_once_with("/models")
+
     def test_invalid_navigation_keeps_input(self):
         w = self.w
         w.table.selectRow(1)
@@ -177,3 +275,23 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(w.table.currentIndex().row(), 1)
         self.assertEqual(w.translation.toPlainText(), "Bad")
         self.assertEqual(w.project.done, 0)
+
+    def test_verify_button_compares_copy_with_saved_draft(self):
+        w = self.w
+        out = self.base / "copy"
+        w.translation.insertPlainText("Ouvrir")
+        w.save.click()
+        w.project.export(out, keep_source=True)
+        with patch.object(
+            window.QFileDialog, "getExistingDirectory", return_value=str(out)
+        ):
+            w.verify_button.click()
+            self.wait(w)
+            self.assertEqual(self.notice.call_args.args[1], "Partial patch verified")
+            w.translation.insertPlainText("Somme %1")
+            w.verify_button.click()
+            self.wait(w)
+            self.assertEqual(
+                self.notice.call_args.args[1], "Copy does not match this draft"
+            )
+            self.assertIn("data/Items.json", self.notice.call_args.args[2])

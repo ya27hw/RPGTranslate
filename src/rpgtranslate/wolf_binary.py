@@ -1,9 +1,136 @@
-"""Data reader and writer for unencrypted WOLF RPG Editor files.
+"""Low-level binary parser/serializer for WOLF RPG Editor (ウディタ) project files.
 
-See WOLF-LICENSE.txt for the upstream license. The upstream implementation
-compared the format against elizagamedev/wolftrans (MPL-2.0), KCFindstr/rewolf-trans
-and Sinflower/WolfTL (MIT). This module handles classic and LZ4 layouts.
-Protected files are outside the supported scope.
+RESEARCH PROVENANCE / HOW THIS WAS VERIFIED
+============================================
+WOLF RPG Editor's .dat/.project/.mps formats have no official documentation.
+This module was ported after cross-reading three independent community
+implementations (each an independent reverse-engineering effort -- this is
+triangulated, not "trust one source"):
+
+  - elizagamedev/wolftrans (Ruby, MPL-2.0, ~2016, the original reverse-
+    engineering effort; other tools cite it as their reference)
+    https://github.com/elizagamedev/wolftrans
+  - KCFindstr/rewolf-trans (TypeScript, ~2019-2021)
+    https://github.com/KCFindstr/rewolf-trans
+  - Sinflower/WolfTL (C++, MIT, actively maintained 2024-2026 -- the most
+    complete of the three; its README claims tested support for "WolfPro"
+    protected games)
+    https://github.com/Sinflower/WolfTL
+
+The three agree byte-for-byte on the core "classic"/unprotected format (magic
+numbers, string encoding, event/page/command framing, database
+type/field/data layout). Where they disagree (see the ENCRYPTION note below)
+this module says so explicitly instead of silently picking one.
+
+wolftrans is MPL-2.0. No wolftrans source was copied verbatim here -- this is
+an independent Python port of the *file format* (which is not itself
+copyrightable), cross-checked against the MIT-licensed WolfTL and the
+unlicensed-but-public rewolf-trans for agreement. This notice exists because
+the porting effort leaned on wolftrans's class/field layout as the reference
+structure, and MPL-2.0 asks that derived files carry a source + license note.
+
+WHAT IS **NOT** VERIFIED
+=========================
+No real WOLF RPG Editor project was available for this milestone (unlike the
+VX Ace/XP/VX adapters, which at least had rubymarshal to lean on -- WOLF has
+no synthetic-fixture precedent in this repo either, and no free/official
+sample project was located during this research pass). Everything below was
+derived from reading the three tools' source and hand-building a synthetic
+fixture that matches their documented byte layout
+(tests/conftest.py's build_wolf_project()). It has never been run against an
+actual WOLF-authored file. Treat this the same way vxace.py's own header
+treats its field names: internally consistent and triangulated, not
+field-proven -- re-verify against a real project before trusting this on a
+game you care about.
+
+SCOPE -- what this module parses
+=================================
+  - Data/MapData/**/*.mps           (WolfMap: tileset/width/height/events/
+    pages/commands)
+  - Data/BasicData/*.project + matching *.dat (WolfDatabase: the
+    type/field/data schema-plus-values pattern used for Actors/Items/etc.
+    -equivalent tables)
+  - Data/BasicData/CommonEvent.dat  (WolfCommonEvents: shared/common event
+    scripts -- where a large fraction of real WOLF game dialogue tends to
+    live)
+  - String encoding: cp932 (a Shift-JIS variant) before editor v2.2, UTF-8
+    from v2.2 onward. CORRECTION vs. this project's spec section 6.4 (which
+    is itself labeled secondhand/to-be-reverified): encoding is not actually
+    picked by "probing a version number" field. Every format's magic-number
+    header has one designated byte that reads 0x00 for cp932 builds and 0x55
+    ('U') for UTF-8 builds (see WolfTL's `MagicNumber.utf8Idx`); this module
+    checks that one byte per file, not a version integer, to choose cp932 vs.
+    utf-8.
+
+SCOPE -- explicitly NOT handled (known gaps, not oversights)
+================================================================
+  1. "WolfPro" AES-protected releases. WOLF RPG Editor's paid/Pro tier can
+     encrypt Data files with escalating schemes across editor versions (v3.1
+     adds a custom key blob, v3.3 uses AES-CTR keyed via a Mersenne-Twister-
+     seeded RNG chain, v3.5 layers a SHA-512 password/salt derivation on top).
+     WolfTL (C++) has ported all of these, proving it is *possible* -- but
+     porting that much bespoke crypto (MT19937 + AES key schedule/CTR +
+     SHA-512, none of which have a stdlib-only Python equivalent verified to
+     match bit-for-bit) is a substantially larger, harder-to-verify-without-
+     real-protected-files effort than fits this milestone. `read()` raises a
+     clear, actionable WolfFormatError naming "WolfPro"/encryption instead of
+     attempting to guess or silently emitting garbage.
+  2. The simpler "classic" per-file XOR/LCG cipher (used for lightly-
+     protected, pre-Pro projects) is understood in principle -- it is a
+     MSVC-rand-style linear congruential generator XORed byte-by-byte, and
+     two of the three reference tools agree on the algorithm byte-for-byte.
+     It is deliberately NOT implemented here, because the three tools
+     disagree on whether/how it even applies to Database .dat files
+     specifically (wolftrans's Ruby applies it to Database.dat; WolfTL's
+     newer C++ `FileCoder::load()` appears to skip the classic-XOR call
+     specifically for `WolfFileType::DataBase`). Given real disagreement
+     between the only two available references and no sample file to
+     adjudicate with, guessing would risk silently-wrong output, which is
+     worse than a clear refusal. Any file whose first byte is not 0x00 is
+     treated as "encrypted, unsupported" and raises rather than being parsed.
+  3. Game.dat is not parsed at all. It carries mostly non-dialogue metadata
+     (window title, font names, a large trailing "unknown" blob even the
+     reference tools admit they don't fully understand) and contributes
+     little translatable text; skipping it keeps this module's
+     synthetic-fixture surface smaller without materially reducing
+     translation coverage.
+  4. 已解决（M4.9，针对真实 WOLF RPG Editor v3.712 自带示例工程验证——见下方
+     说明）：之前以为是"新版编辑器才有"的 Map/CommonEvent/Database 格式
+     （LZ4 块压缩正文、每种格式各自的版本字节触发压缩，外加 Page 上的
+     `features`/`page_transfer` 字段、地图格式到 v3.5 后每条 Command 末尾的
+     额外字节块）实测下来是**当前版本编辑器保存的所有文件默认都长这样**，
+     不是稀有的新变体。本模块现在两种都支持：版本号低于压缩阈值走旧版
+     "classic" 直接解析；达到阈值则先做 LZ4 解压（见 `ByteReader.unpack_lz4`），
+     对应 WolfTL 的 `FileCoder::Unpack`。
+  5. 字段类型边界情况：WolfTL 的 Database `Type::ReadDat` 有一个分支，当
+     `unknown1 == STRING_INDICATOR (0x0001D4C0)` 时会多读一个字符串；
+     wolftrans 的 Ruby 版本没有对应逻辑。这里也照样搬过来（见
+     `DbType.unknown2`），成本很低，且已经用真实工程的 Type 记录交叉验证过
+     （虽然没有一条命中这个哨兵值，但为了和 WolfTL 保持结构对齐，这个字段
+     该有还是要有）。
+
+真实工程验证（M4.9）
+================================
+下载了 WOLF RPG Editor 官方编辑器自带的示例游戏（编辑器自身发行 ZIP 里内置
+的"サンプルゲーム"，https://www.silversecond.com/WolfRPGEditor/ ——即编辑器
+官方自带、未加密、授权明确的工程，不是转发的第三方游戏）实测跑通了一遍
+extract+inject，针对其真实的 Map/CommonEvent/Database 文件。正是这一步测出
+了上面第 4 条：示例工程里**所有**文件都是 LZ4 压缩的（v3.712 编辑器默认就
+这么存），导致旧版"只支持 classic 格式"的解析器在这份示例的所有文件上
+都直接报错，直到补上压缩支持和 v3.5 结构改动才跑通。写回时 LZ4 重新压缩
+**不能保证**复现出与原文件逐字节相同的压缩数据（Python 的 `lz4` 绑定和
+编辑器自带的压缩器对同样的输入可能选择不同但同样合法的 LZ4 分块方式）——
+所以"未翻译时写回逐字节不变"这条保证，对压缩格式文件降级为"解压后内容
+逐字节不变"；具体验证方式见
+`test_wolf_roundtrip_untranslated_inject_is_byte_identical`。示例工程本身
+的 Data 文件夹没有提交进本仓库（编辑器自带示例的再分发权限和"完全自由
+转发"不是一回事），只保留了从中学到的格式知识。
+
+M4.9 的 GO / NO-GO 结论
+=========================
+未加密的 WOLF 工程——不管是 classic 格式还是 LZ4 压缩格式，Map 页面格式
+是 v3.5 前还是后——都 GO。WolfPro 加密发行版、经典 XOR 加密工程依然
+NO-GO（明确报错，绝不悄悄产出空结果）。
 """
 
 from __future__ import annotations

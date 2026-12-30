@@ -12,7 +12,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
-from . import games, inference, text, pipeline
+from . import games, inference, text, pipeline, publication, provider, recovery
 from .provider import Fault, atomic, home, load, state_path
 
 
@@ -83,10 +83,15 @@ def summary(state):
         "unchanged_text",
         "warning_count",
         "width_warning_count",
+        "fidelity_warning_count",
         "skipped_count",
         "skipped_locations",
         "throughput_degraded",
         "effective_concurrency",
+        "speed_reason",
+        "saved_per_minute",
+        "timings",
+        "reset_at",
         "pass_number",
         "stop_reason",
     )
@@ -125,10 +130,12 @@ def report(jid, include_source=False):
     state["configured_model"] = state.get("configured_model") or "auto"
     # Keep the endpoint binding in the private job, never print an API path or secret.
     binding = state.pop("endpoint", None)
+    for key in ("provider_identity", "inflight_rows", "uncertain_rows"):
+        state.pop(key, None)
     state["endpoint_profile"] = state["profile"]
     try:
         cfg = load(state["profile"])
-        if binding == pipeline.key(cfg.url, cfg.key_env):
+        if binding == pipeline.key(cfg.url, cfg.key_env, cfg.strata_profile):
             url = urlsplit(cfg.url)
             # Omit private route segments, credentials and instance configuration.
             state["endpoint"] = f"{url.scheme}://{url.netloc}"
@@ -174,8 +181,9 @@ def create(src, out, profile, **opts):
         id=jid,
         status="queued",
         profile=profile,
-        endpoint=pipeline.key(cfg.url, cfg.key_env),
+        endpoint=pipeline.key(cfg.url, cfg.key_env, cfg.strata_profile),
         configured_model=cfg.model,
+        token_budget=cfg.token_budget,
         input=str(src),
         destination=str(dest),
         target=opts["target"],
@@ -268,7 +276,7 @@ def validate(jid):
     )
 
 
-class Job:
+class Job(recovery.Requests):
     def __init__(self, jid):
         self.p = path_for(jid)
         self.id = jid
@@ -304,12 +312,23 @@ class Job:
         )
         return data["keys"]
 
+    def verify_binding(self, profile):
+        s = self.state
+        current = load(s["profile"])
+        binding = provider.profile_identity(current)
+        if s.get("provider_identity", binding) != binding:
+            raise Fault("Provider or login changed. Restore the original connection.")
+        if s.get("model") and profile.model not in (s["model"], s["configured_model"]):
+            raise Fault("Model changed. Restore the original model.")
+        s["provider_identity"] = binding
+
     def ensure_provider(self, profile):
         if self.provider_checked:
             return
         s = self.state
         stage = s["stage"]
         s["stage"] = "provider"
+        self.verify_binding(profile)
         self.save()
         profile.model = s["configured_model"]
         inference.check_provider(self, profile)
@@ -393,6 +412,7 @@ class Job:
                     raise Fault("Background worker is already queued")
                 (self.p / "cancel").unlink(missing_ok=True)
             s.pop("worker_pending", None)
+            self.recover_requests()
             self.provider_checked = False
             self.max_passes = max_passes
             self.stall_exit = stall_exit
@@ -525,10 +545,16 @@ class Job:
                     )
                 self.save()
                 profile = load(s["profile"])
+                if not self.offline:
+                    if s.get("token_budget", profile.token_budget) != profile.token_budget:
+                        raise Fault("Job token budget changed. Restore the original budget.")
+                    s["token_budget"] = profile.token_budget
                 if self.concurrency is not None:
                     profile.concurrency = self.concurrency
                     profile.validate()
-                anchor = pipeline.key(profile.url, profile.key_env)
+                anchor = pipeline.key(
+                    profile.url, profile.key_env, profile.strata_profile
+                )
                 if (
                     s.get("endpoint", anchor) != anchor
                     or s.get("configured_model", profile.model) != profile.model
@@ -564,13 +590,18 @@ class Job:
             if games.manifest(stage) != original:
                 raise Fault("Input changed during copy")
             expected = original.copy()
-            for rel, changes in edits.items():
+            keyboard = publication.keyboard_file(
+                s["engine"], opts["target"], docs, edits
+            )
+            for rel, doc in docs.items():
                 self.check_cancel()
-                doc = docs[rel]
-                if not any(changes[u.key] != u.text for u in doc.units):
-                    continue
+                changes = edits.get(rel, {})
                 try:
-                    data = doc.render(changes)
+                    data = publication.render(
+                        doc, changes, keyboard=rel == keyboard, target=opts["target"]
+                    )
+                    if data is None:
+                        continue
                 except (ValueError, UnicodeError):
                     self.invalidate(rel, changes)
                 f = stage / rel
@@ -590,7 +621,9 @@ class Job:
                 raise Fault("Engine or data files changed")
             for rel, doc in readback.items():
                 actual = {u.key: u.text for u in doc.units}
-                planned = edits.get(rel, {})
+                planned = publication.expected(
+                    docs[rel], edits.get(rel, {}), target=opts["target"]
+                )
                 if actual != planned:
                     bad = [loc for loc, v in planned.items() if actual.get(loc) != v]
                     self.invalidate(rel, bad or planned)

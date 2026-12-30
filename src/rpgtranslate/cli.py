@@ -16,7 +16,7 @@ def parser():
         prog="rpgtranslate",
         description="Translate accessible RPG Maker data into a new copy.",
     )
-    p.add_argument("--version", action="version", version="%(prog)s 1.0.0rc3")
+    p.add_argument("--version", action="version", version="%(prog)s 1.0.0rc14")
     p.add_argument(
         "--json", action="store_true", help="Machine-readable output (any position)"
     )
@@ -24,6 +24,7 @@ def parser():
     for name, desc in {
         "configure": "Create or update a named profile",
         "profiles": "List configured profiles",
+        "install-skills": "Install offline agent skills for translation and review",
         "doctor": "Check local dependencies and live model selection",
         "models": "List available models",
         "find": "Discover games beneath an authorized directory",
@@ -41,8 +42,20 @@ def parser():
         "ocr": "Extract and translate a single image into a text sidecar",
     }.items():
         cmd = subs.add_parser(name, help=desc)
+        if name == "install-skills":
+            cmd.add_argument("directory", type=Path, help="Agent skills directory")
+            cmd.add_argument(
+                "--dry-run", action="store_true", help="Preview changes without writing"
+            )
+            cmd.add_argument(
+                "--replace",
+                action="store_true",
+                help="Update only unmodified copies managed by RPGTranslate",
+            )
         if name in ("configure", "models", "doctor", "translate", "ocr"):
-            cmd.add_argument("--profile", default="local")
+            cmd.add_argument(
+                "--profile", default=None if name == "configure" else "strata"
+            )
         if name in ("detect", "inspect", "translate", "find", "ocr"):
             cmd.add_argument("path", type=Path)
         if name in (
@@ -64,6 +77,13 @@ def parser():
                 help="Show private source excerpts for failed rows",
             )
         if name == "configure":
+            cmd.add_argument("--adapter", choices=["api", "codex"])
+            cmd.add_argument(
+                "--adaptive",
+                action=argparse.BooleanOptionalAction,
+                default=None,
+                help="Adapt parallel requests up to the configured concurrency limit",
+            )
             cmd.add_argument(
                 "--auto-tokens",
                 action=argparse.BooleanOptionalAction,
@@ -74,6 +94,7 @@ def parser():
                 "url",
                 "model",
                 "key_env",
+                "strata_profile",
                 "context",
                 "concurrency",
                 "timeout",
@@ -166,18 +187,26 @@ def parser():
 def dispatch(a):
     cmd = a.action
     if cmd == "configure":
+        if a.adapter == "codex" and not a.profile:
+            raise provider.Fault("Choose a named Codex connection with --profile NAME.")
         return provider.configure(
-            a.profile,
+            a.profile or "strata",
             {
                 k: v
                 for k, v in vars(a).items()
                 if k not in ("action", "profile", "json") and v is not None
             },
         )
+    if cmd == "install-skills":
+        from .agent_install import install
+
+        return install(a.directory, replace=a.replace, dry_run=a.dry_run)
     if cmd == "profiles":
         return dict(profiles=sorted(provider.profiles()))
     if cmd == "models":
-        return dict(models=provider.load(a.profile).models())
+        # Keep the CLI's boolean field. Only an affirmative report means loaded.
+        models = provider.load(a.profile).models()
+        return dict(models=[dict(m, loaded=m["loaded"] is True) for m in models])
     if cmd == "doctor":
         profile = provider.load(a.profile)
         discovery = profile.check_model()
@@ -212,6 +241,16 @@ def dispatch(a):
                     errors.append("Directory containing links excluded")
                     continue
                 engine = games.identify(folder)
+                packed = [folder / n for n in names if n.lower().endswith(".rgss2a")]
+                if packed:
+                    if engine or len(packed) > 1 or not packed[0].is_file():
+                        errors.append("Ambiguous VX archive folder")
+                        continue
+                    with packed[0].open("rb") as stream:
+                        if stream.read(8) == b"RGSSAD\0\x01":
+                            engine = "vx"
+                        else:
+                            errors.append("Unsupported VX archive header")
                 if engine:
                     found.append(
                         dict(

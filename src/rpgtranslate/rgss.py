@@ -9,7 +9,7 @@ import codecs
 from dataclasses import dataclass
 from pathlib import Path
 
-from .base import Document, Unit
+from .base import SCENE_BREAKS, Document, Unit
 
 _MAX_BYTES = 64 * 1024 * 1024
 _MAX_VALUES = 1_000_000
@@ -305,6 +305,8 @@ class _Extractor:
         self.uses = {}
         self.mirrors = {}
         self.choices = {}
+        self.scenes = {}
+        self.segments = {}
 
     def warn(self, message):
         if len(self.warnings) < 100:
@@ -335,6 +337,10 @@ class _Extractor:
             raise ValueError("Invalid RGSS event command")
         context = f"Event {group} command {obj.index} code {code}"
         params = self.array(obj.value.get(b"@parameters"), context)
+        segment, level = self.segments.get(group, (0, 0))
+        if level != indent or code in SCENE_BREAKS:
+            segment = obj.index
+        self.segments[group] = segment, indent
         key = group, indent
         if code == 404:
             self.choices.pop(key, None)
@@ -347,6 +353,7 @@ class _Extractor:
             return
         if code in (401, 405) or (code == 101 and self.engine == "xp"):
             self.add(params[0], "dialogue", context)
+            self.scenes[context] = f"{group}:{segment}"
         elif code == 102:
             options = self.array(params[0], context)
             self.choices[key] = options
@@ -462,7 +469,14 @@ class _Extractor:
             if not text.strip():
                 continue
             key = f"s{obj.index}"
-            unit = Unit(key, text, kind, context, encoding=encoding)
+            unit = Unit(
+                key,
+                text,
+                kind,
+                context,
+                encoding=encoding,
+                scene=self.scenes.get(context, "") if obj.refs == 1 else "",
+            )
             spans[key] = (unit, [(obj.start, obj.end), *self.mirrors.get(obj, [])])
         return spans
 

@@ -168,6 +168,9 @@ def _ini_hint(directory: Path) -> str | None:
 
 def _encoding(hint, rows):
     if hint:
+        # Python 3.11 does not register the Windows-31J alias for CP932.
+        if re.fullmatch(r"windows[-_ ]?31j", hint, re.IGNORECASE | re.ASCII):
+            return "cp932"
         if hint.isdecimal():
             hint = "cp" + hint
         try:
@@ -191,7 +194,8 @@ def _encoding(hint, rows):
         except UnicodeDecodeError:
             pass
         try:
-            if re.search(r"[\u3000-\u30ff\u3400-\u9fff]", sample.decode("cp932")):
+            decoded = sample.decode("cp932")
+            if re.search(r"[\u3000-\u30ff\u3400-\u9fff]|[ｦ-ﾟ]{4,}", decoded):
                 return "cp932"
         except UnicodeDecodeError:
             pass
@@ -220,7 +224,16 @@ def parse(path: Path, engine: str, encoding: str | None = None) -> Document:
         )
     units = []
     by_key = {}
+    last = None
+    scene = ""
     for key, kind, data in rows:
+        prefix, sep, index = key.rpartition("/commands/")
+        if kind == "dialogue" and sep and index.isdecimal():
+            if last != (prefix, int(index) - 1):
+                scene = key
+            last = (prefix, int(index))
+        else:
+            scene, last = "", None
         try:
             text = data.decode(codec)
         except UnicodeDecodeError as exc:
@@ -234,6 +247,7 @@ def parse(path: Path, engine: str, encoding: str | None = None) -> Document:
             text,
             kind,
             context=key,
+            scene=scene,
             encoding=codec,
             limit={"dialogue": 48, "choice": 32}.get(kind, 0),
         )
