@@ -53,6 +53,7 @@ class Commands:
         self.menus["File"].addSeparator()
         add("File", "save", "Save line", self.save_shortcut, "Ctrl+S", "save")
         add("File", "export", "Export copy…", self.export, "Ctrl+Shift+E", "export")
+        add("File", "play", "Play translated copy", self.play_copy)
         add("File", "csv", "Export review CSV…", self.export_csv)
         add("File", "verify", "Verify copy…", self.verify_copy, None, "shield")
         self.menus["File"].addSeparator()
@@ -198,6 +199,7 @@ class Commands:
         self.settings_tool.setAccessibleName("Translation settings")
         bar.addSeparator()
         self.export_button = tool("export", "Export copy", "export")
+        self.play_button = tool("play", "Play translated copy", "play")
         self.verify_button = tool("verify", "Verify", "shield")
         space = QWidget()
         space.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -224,6 +226,7 @@ class Commands:
             elif key in (
                 "close",
                 "export",
+                "play",
                 "csv",
                 "reset_all",
                 "verify",

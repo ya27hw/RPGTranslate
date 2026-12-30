@@ -1,5 +1,8 @@
 """Native desktop workflow. Files and provider replies are always plain text."""
 
+from pathlib import Path
+from PySide6.QtCore import QProcess, QSettings
+from .play import command
 import sqlite3
 import sys
 import time
@@ -1053,7 +1056,46 @@ class Window(Workspace, Commands, QMainWindow):
         self.update_after_edit()
         self.hint.setText("All translations reset")
 
-    def export(self):
+    def play_copy(self):
+        if not self.commit() or self.worker:
+            return
+        p = self.project
+        key = "play/" + p.folder.name
+        default = p.path.with_name(f"{p.path.stem}-{p.target}")
+        path = Path(QSettings("RPGTranslate", "Desktop").value(key, str(default)))
+        if path.exists():
+            self.run("Checking translated copy…", lambda progress: p.verify(path),
+                     self.launch_copy)
+        else:
+            self.export(play=True)
+
+    def launch_copy(self, result):
+        if result["patch"] == "mismatch":
+            if notice(self, "Copy differs from this draft",
+                      "Edits or saves may have changed the copy. Choose a new folder to keep the old copy intact.",
+                      "Export new copy"):
+                self.export(play=True)
+            return
+        if result["patch"] not in ("verified", "partial"):
+            self.exported(result)
+            return
+        folder = Path(result["output"])
+        try:
+            args = command(folder)
+            runner = "Wine" if len(args) > 1 else "Linux"
+            if not notice(self, "Run this game?",
+                          f"{args[-1]}\n\n{runner} will run this program with your user permissions. Only play games you trust.\n"
+                          f"{result['remaining']:,} untranslated lines.",
+                          "Launch game"):
+                return
+            started, _ = QProcess.startDetached(args[0], args[1:], str(folder))
+            if not started:
+                raise OSError("Could not start the game launcher.")
+            self.hint.setText(f"Launch requested via {runner} · {folder}")
+        except OSError as exc:
+            notice(self, "Cannot launch game", f"{exc}\n{folder}")
+
+    def export(self, *, play=False):
         if not self.commit():
             return
         p = self.project
@@ -1078,8 +1120,13 @@ class Window(Workspace, Commands, QMainWindow):
                 lambda progress: p.export(
                     path, keep_source=bool(left), report=progress
                 ),
-                self.exported,
+                self.play_exported if play else self.exported,
             )
+
+    def play_exported(self, result):
+        if result["patch"] in ("verified", "partial"):
+            QSettings("RPGTranslate", "Desktop").setValue("play/" + self.project.folder.name, result["output"])
+        self.launch_copy(result)
 
     def verify_copy(self):
         if not self.commit():

@@ -138,3 +138,7 @@ The skill asks Hermes to orchestrate the CLI and keep dialogue out of chat. Agen
 - Run `python -m unittest discover -s tests` in the installed environment. Generate your own fixture with `python tools/sample.py /tmp/Harbor`. Run `python tools/roundtrip.py /tmp/new-exports /tmp/Harbor` for an offline structural test. Test output is artificial. See [legacy build instructions](src/rpgtranslate/lcf/README.md) and [MV/MZ field tests](docs/modern-evidence.md).
 - New adapters register in `games.ADAPTERS` and implement `parse(path, engine, encoding)` returning a `Document` with stable `Unit` locators, a data-only renderer and explicit warnings. Add detection, file filters, round-trip tests and an independent runtime check.
 - The bundled [rpgrt notice](src/rpgtranslate/lcf/NOTICE.txt) and [WOLF license](src/rpgtranslate/WOLF-LICENSE.txt) cover reused components. No engine runtime, game data, API credentials or inference weights are distributed.
+
+## Play translated copy
+
+Choose Play translated copy and select a new output folder. The editor checks the export and asks before launching a native Linux executable or using Wine for Game.exe or RPG_RT.exe. Subsequent clicks check the remembered copy again. If saves or edits changed it, choose a fresh folder to preserve the previous copy. Wine compatibility varies by game.
